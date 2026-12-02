@@ -92,9 +92,13 @@ jobs:
               | grep -oiE '.{0,160}(proof|proven|proved|solved|resolved|P ?= ?NP|P ?!= ?NP).{0,160}' \
               | head -n 5 | sed 's/^/> /')
             [ -z "$excerpt" ] && excerpt="> (no proof-related text found; the page may have been redesigned)"
-            body=$(printf '@%s pequalnp.com no longer says **"Still unsolved"**.\n\nCheck it: %s\n\nRelevant text on the page now:\n\n%s\n\n_Detected %s UTC by the P vs NP watch workflow. A changed page is a reason to look, not proof that P vs NP is settled._' \
-              "$OWNER" "$URL" "$excerpt" "$(date -u '+%Y-%m-%d %H:%M')")
-            issue_url=$(gh issue create --title "P vs NP status changed on pequalnp.com" \
+            note=""
+            [ "$SIMULATE" != "none" ] && note=$'**This is a test alert from a manual run; nothing changed on the site.**\n\n'
+            body=$(printf '%s@%s pequalnp.com no longer says **"Still unsolved"**.\n\nCheck it: %s\n\nRelevant text on the page now:\n\n%s\n\n_Detected %s UTC by the P vs NP watch workflow. A changed page is a reason to look, not proof that P vs NP is settled._' \
+              "$note" "$OWNER" "$URL" "$excerpt" "$(date -u '+%Y-%m-%d %H:%M')")
+            title="P vs NP status changed on pequalnp.com"
+            [ "$SIMULATE" != "none" ] && title="[TEST - not real] $title"
+            issue_url=$(gh issue create --title "$title" \
                           --label "$LABEL" --body "$body")
             echo "Opened $issue_url"
             save_state "changed ${issue_url##*/}"

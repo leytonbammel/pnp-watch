@@ -1,10 +1,16 @@
 name: P vs NP watch
 
-# Checks pequalnp.com every 5 minutes (GitHub's shortest schedule).
-# When the page stops saying "Still unsolved", it opens a GitHub issue that
-# @-mentions you, so you get an email (and a phone push with GitHub Mobile).
-# When the phrase comes back, it comments and closes that issue.
-# The last known status is kept in .pnp-state, committed only when it changes.
+# Checks https://pequalnp.com/pnp every 5 minutes (GitHub's shortest schedule).
+# The page has a hero: "Does P = NP?" followed by "Still unsolved."
+#
+#   unsolved  "Still unsolved" is on the page              -> no alert
+#   changed   heading is there, "Still unsolved" is gone   -> PROOF ALERT issue
+#   unknown   neither is there, or the page is gone (404)  -> MAINTENANCE issue
+#             (site redesigned; the watcher needs updating, nothing was proven)
+#
+# Each alert is a GitHub issue that @-mentions you (email + GitHub Mobile push).
+# When the page reads "Still unsolved" again, the open issue is closed.
+# The last status is kept in .pnp-state, committed only when it changes.
 
 on:
   schedule:
@@ -12,14 +18,14 @@ on:
   workflow_dispatch:
     inputs:
       simulate:
-        description: "Test the alert without waiting for a real change"
+        description: "Test an alert without waiting for a real change"
         type: choice
-        options: [none, changed, unsolved]
+        options: [none, changed, unsolved, unknown]
         default: none
 
 permissions:
   contents: write   # .pnp-state and keepalive commits
-  issues: write     # open/close the alert issue
+  issues: write     # open/close alert issues
 
 concurrency:
   group: pnp-watch
@@ -38,79 +44,102 @@ jobs:
           GH_REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
           SIMULATE: ${{ inputs.simulate || 'none' }}
-          URL: https://pequalnp.com/
+          URL: https://pequalnp.com/pnp
           LABEL: pnp-alert
           STATE_FILE: .pnp-state
         run: |
           set -uo pipefail
+          HEADING='does[[:space:]]+P[[:space:]]*=[[:space:]]*NP'
+          UNSOLVED='still[[:space:]]+unsolved'
 
-          if [ "$SIMULATE" = "changed" ]; then
-            html="<html><body><h1>P vs NP</h1><p>Proven! (simulated test)</p></body></html>"
-          elif [ "$SIMULATE" = "unsolved" ]; then
-            html="<html><body><h1>P vs NP</h1><p>Still unsolved. (simulated test)</p></body></html>"
-          elif ! html=$(curl -fsSL --max-time 30 --retry 2 --retry-delay 5 \
-                          -A "pnp-watch (GitHub Actions)" "$URL"); then
-            # Site down or blocked: don't raise a false alarm, just try again next run.
-            echo "::warning::Could not fetch $URL; skipping this run."
-            exit 0
-          fi
+          # ---- 1. Get the page ------------------------------------------------
+          code=200
+          case "$SIMULATE" in
+            changed)  html='<h1>Does P = NP?</h1><p>Proven: P != NP. (simulated test)</p>' ;;
+            unsolved) html='<h1>Does P = NP?</h1><p>Still unsolved.</p>' ;;
+            unknown)  html='<h1>Welcome to the new OpenGoat</h1><p>P = NP and more. (simulated test)</p>' ;;
+            *)
+              code=$(curl -sSL --max-time 30 --retry 2 --retry-delay 5 \
+                       -A "pnp-watch (GitHub Actions)" -o page.html -w '%{http_code}' "$URL") || code=000
+              html=$(cat page.html 2>/dev/null || true) ;;
+          esac
 
-          # Strip tags and collapse whitespace so the phrase matches across markup.
-          text=$(printf '%s' "$html" \
-            | sed -E 's/<(script|style)[^>]*>.*<\/(script|style)>//g; s/<[^>]+>/ /g' \
-            | tr -s '[:space:]' ' ')
+          # ---- 2. Page -> plain text (drops comments, scripts, styles, tags) ---
+          text=$(printf '%s' "$html" | perl -0777 -pe '
+            s/<!--.*?-->//gs; s/<head\b.*?<\/head\s*>//gsi;
+            s/<(script|style|template|noscript|svg)\b.*?<\/\1\s*>//gsi;
+            s/<[^>]+>/ /g;
+            s/&nbsp;|&#160;|\xC2\xA0/ /g; s/&amp;/&/g; s/&ne;|\xE2\x89\xA0/!=/g;
+            s/\s+/ /g;')
 
-          # A bot-check or empty JavaScript shell isn't the real page: skip rather than false-alarm.
-          if ! printf '%s' "$text" | grep -qE 'NP'; then
-            echo "::warning::Page didn't look like pequalnp.com (no 'NP' in text); skipping this run."
-            exit 0
-          fi
-
-          if printf '%s' "$text" | grep -qiE 'still[[:space:]]+unsolved'; then
-            status=unsolved
+          # ---- 3. Classify ----------------------------------------------------
+          if [ "$code" = 404 ] || [ "$code" = 410 ]; then
+            status=unknown; why="$URL returned HTTP $code (page moved or removed)"
+          elif [ "$code" != 200 ]; then
+            # Site down, rate-limited, etc.: transient, don't alarm. Next run retries.
+            echo "::warning::$URL returned HTTP $code; skipping this run."; exit 0
+          elif ! printf '%s' "$text" | grep -qE 'NP'; then
+            # Bot check or empty JavaScript shell rather than the real page.
+            echo "::warning::Page didn't look like pequalnp.com (no 'NP' in text); skipping this run."; exit 0
+          elif printf '%s' "$text" | grep -qiE "$UNSOLVED"; then
+            status=unsolved; why=""
+          elif printf '%s' "$text" | grep -qiE "$HEADING"; then
+            status=changed;  why="the \"Does P = NP?\" heading is there but \"Still unsolved\" is gone"
           else
-            status=changed
+            status=unknown;  why="neither \"Does P = NP?\" nor \"Still unsolved\" is on the page any more"
           fi
 
-          # Previous state: "unsolved" or "changed <issue number>".
+          hero=$(printf '%s' "$text" | grep -oiE "$HEADING.{0,200}" | head -n 1)
           read -r prev prev_issue < "$STATE_FILE" 2>/dev/null || { prev=unsolved; prev_issue=; }
           echo "Status: $status (previously: $prev${prev_issue:+ #$prev_issue})"
+          echo "Hero text: ${hero:-<not found>}"
 
-          save_state() {
-            echo "$1" > "$STATE_FILE"
-            git config user.name  "github-actions[bot]"
-            git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-            git add "$STATE_FILE"
-            git commit -q -m "pnp-watch: status is now $status"
-            git push -q
-          }
+          [ "$status" = "$prev" ] && { echo "No change to report."; exit 0; }
 
-          if [ "$status" = "changed" ] && [ "$prev" != "changed" ]; then
+          # ---- 4. Status changed: close the old alert, open a new one ----------
+          now=$(date -u '+%Y-%m-%d %H:%M')
+          if [ -n "${prev_issue:-}" ]; then
+            if [ "$status" = unsolved ]; then
+              msg="$URL says \"Still unsolved\" again as of $now UTC. Closing."
+            else
+              msg="Status moved from **$prev** to **$status** at $now UTC; see the new alert."
+            fi
+            gh issue close "$prev_issue" --comment "$msg" || true
+          fi
+
+          new_state="$status"
+          if [ "$status" != unsolved ]; then
             gh label create "$LABEL" --color B60205 \
               --description "pequalnp.com status changed" --force >/dev/null 2>&1 || true
-            excerpt=$(printf '%s' "$text" \
-              | grep -oiE '.{0,160}(proof|proven|proved|solved|resolved|P ?= ?NP|P ?!= ?NP).{0,160}' \
-              | head -n 5 | sed 's/^/> /')
-            [ -z "$excerpt" ] && excerpt="> (no proof-related text found; the page may have been redesigned)"
+            excerpt=$( { [ -n "$hero" ] && printf '%s\n' "$hero"; \
+                         printf '%s' "$text" | grep -oiE '.{0,160}(proof|proven|proved|refuted|solved|resolved|P ?!= ?NP).{0,160}' | head -n 3; } \
+                       | sed 's/^/> /')
+            [ -z "$excerpt" ] && excerpt="> (no relevant text found)"
             note=""
-            [ "$SIMULATE" != "none" ] && note=$'**This is a test alert from a manual run; nothing changed on the site.**\n\n'
-            body=$(printf '%s@%s pequalnp.com no longer says **"Still unsolved"**.\n\nCheck it: %s\n\nRelevant text on the page now:\n\n%s\n\n_Detected %s UTC by the P vs NP watch workflow. A changed page is a reason to look, not proof that P vs NP is settled._' \
-              "$note" "$OWNER" "$URL" "$excerpt" "$(date -u '+%Y-%m-%d %H:%M')")
-            title="P vs NP status changed on pequalnp.com"
-            [ "$SIMULATE" != "none" ] && title="[TEST - not real] $title"
-            issue_url=$(gh issue create --title "$title" \
-                          --label "$LABEL" --body "$body")
-            echo "Opened $issue_url"
-            save_state "changed ${issue_url##*/}"
-          elif [ "$status" = "unsolved" ] && [ "$prev" = "changed" ]; then
-            if [ -n "$prev_issue" ]; then
-              gh issue close "$prev_issue" \
-                --comment "pequalnp.com says \"Still unsolved\" again as of $(date -u '+%Y-%m-%d %H:%M') UTC."
+            [ "$SIMULATE" != none ] && note=$'**This is a test alert from a manual run; nothing changed on the site.**\n\n'
+            if [ "$status" = changed ]; then
+              title="P vs NP status changed on pequalnp.com"
+              lead="@$OWNER $URL no longer says **\"Still unsolved\"**: $why."
+              tail="_A changed page is a reason to look, not proof that P vs NP is settled._"
+            else
+              title="Maintenance: pnp-watch can't find the P vs NP status (site layout changed?)"
+              lead="@$OWNER **This is not a proof alert.** The watcher can't read the status any more: $why. The site was probably redesigned, so the watcher needs updating."
+              tail="_Until it's updated, a real status change could be missed._"
             fi
-            save_state "unsolved"
-          else
-            echo "No change to report."
+            [ "$SIMULATE" != none ] && title="[TEST - not real] $title"
+            body=$(printf '%s%s\n\nCheck it: %s\n\nRelevant text on the page now:\n\n%s\n\n_Detected %s UTC by the P vs NP watch workflow._ %s' \
+                     "$note" "$lead" "$URL" "$excerpt" "$now" "$tail")
+            issue_url=$(gh issue create --title "$title" --label "$LABEL" --body "$body")
+            echo "Opened $issue_url"
+            new_state="$status ${issue_url##*/}"
           fi
+
+          echo "$new_state" > "$STATE_FILE"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add "$STATE_FILE"
+          git commit -q -m "pnp-watch: status is now $status"
+          git push -q
 
       # GitHub turns off schedules after 60 days with no repo activity.
       # An empty commit every ~50 days keeps this one running.
